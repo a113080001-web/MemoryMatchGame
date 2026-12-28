@@ -63,6 +63,14 @@
     pointer-events: auto;
   }
 
+  /* Title top-right mute button */
+  .title-mute {
+    position: absolute;
+    top: 18px;
+    right: 20px;
+    z-index: 10;
+  }
+
   /* ==================== TITLE SCREEN ==================== */
   #titleScreen {
     padding: 24px;
@@ -569,6 +577,9 @@
   <div class="app" id="appRoot">
     <!-- ========== TITLE SCREEN ========== -->
     <section id="titleScreen" class="screen active">
+      <button class="circle-btn title-mute" id="titleMuteBtn" type="button" title="Sound ON/OFF" aria-label="Sound ON/OFF">
+        <img id="titleMuteIconImg" alt="">
+      </button>
       <div class="decor-card decor-lb"><img class="frame" id="dLeftBack" alt=""></div>
       <div class="decor-card decor-lf">
         <img class="frame" id="dLeftFront" alt="">
@@ -717,6 +728,8 @@
     const timerText        = document.getElementById("timerText");
     const muteBtn          = document.getElementById("muteBtn");
     const muteIconImg      = document.getElementById("muteIconImg");
+    const titleMuteBtn     = document.getElementById("titleMuteBtn");
+    const titleMuteIconImg = document.getElementById("titleMuteIconImg");
     const clearOverlay     = document.getElementById("clearOverlay");
     const resultTimeText   = document.getElementById("resultTimeText");
     const resultMatchesText= document.getElementById("resultMatchesText");
@@ -743,18 +756,28 @@
     } catch (_) {}
 
     function updateMuteIcon() {
-      muteIconImg.src = isMuted ? UI.iconSoundOff : UI.iconSoundOn;
+      const icon = isMuted ? UI.iconSoundOff : UI.iconSoundOn;
+      muteIconImg.src = icon;
+      if (titleMuteIconImg) titleMuteIconImg.src = icon;
     }
     updateMuteIcon();
 
-    // Audio (Web Audio API decoded from base64 WAVs for zero-latency SFX)
+    // Audio: Native <audio loop> for bulletproof BGM + Web Audio (with <audio> fallback) for SFX
     let audioCtx = null;
     const sfxBuffers = {};
     let audioInitStarted = false;
-    let bgmSourceNode = null;
-    let bgmGainNode = null;
-    let bgmDesired = false;
-    const BGM_VOLUME = 0.28;
+    const BGM_VOLUME = 0.68;
+
+    const bgmAudio = new Audio(`data:audio/wav;base64,${SFX_B64.bgm}`);
+    bgmAudio.loop = true;
+    bgmAudio.preload = "auto";
+    bgmAudio.volume = isMuted ? 0 : BGM_VOLUME;
+
+    const sfxFallback = {
+      flip:  new Audio(`data:audio/wav;base64,${SFX_B64.flip}`),
+      match: new Audio(`data:audio/wav;base64,${SFX_B64.match}`),
+      clear: new Audio(`data:audio/wav;base64,${SFX_B64.clear}`)
+    };
 
     function base64ToArrayBuffer(b64) {
       const bin = atob(b64);
@@ -767,58 +790,71 @@
     function ensureAudio() {
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) return;
-        audioCtx = new AC();
+        if (AC) {
+          try { audioCtx = new AC(); } catch (_) {}
+        }
       }
-      if (audioCtx.state === "suspended") {
+      if (audioCtx && audioCtx.state === "suspended") {
         audioCtx.resume().catch(() => {});
       }
-      if (!audioInitStarted) {
+      if (audioCtx && !audioInitStarted) {
         audioInitStarted = true;
-        for (const [key, b64] of Object.entries(SFX_B64)) {
-          audioCtx.decodeAudioData(base64ToArrayBuffer(b64))
-            .then(buf => {
-              sfxBuffers[key] = buf;
-              if (key === "bgm" && bgmDesired) startBgm();
-            })
+        for (const key of ["flip", "match", "clear"]) {
+          audioCtx.decodeAudioData(base64ToArrayBuffer(SFX_B64[key]))
+            .then(buf => { sfxBuffers[key] = buf; })
             .catch(() => {});
         }
       }
     }
 
     function startBgm() {
-      bgmDesired = true;
-      ensureAudio();
-      if (!audioCtx || !sfxBuffers.bgm || bgmSourceNode) return;
-      bgmGainNode = audioCtx.createGain();
-      bgmGainNode.gain.value = isMuted ? 0 : BGM_VOLUME;
-      bgmGainNode.connect(audioCtx.destination);
-      bgmSourceNode = audioCtx.createBufferSource();
-      bgmSourceNode.buffer = sfxBuffers.bgm;
-      bgmSourceNode.loop = true;
-      bgmSourceNode.connect(bgmGainNode);
-      bgmSourceNode.start(0);
+      if (isMuted) return;
+      bgmAudio.volume = isCleared ? BGM_VOLUME * 0.45 : BGM_VOLUME;
+      if (bgmAudio.paused) {
+        bgmAudio.play().catch(() => {});
+      }
     }
 
     function setBgmVolume(vol) {
-      if (!bgmGainNode || !audioCtx) return;
-      const target = isMuted ? 0 : vol;
-      bgmGainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.08);
+      bgmAudio.volume = isMuted ? 0 : vol;
+      if (!isMuted && bgmAudio.paused) {
+        bgmAudio.play().catch(() => {});
+      }
     }
 
-    function playSfx(key, volume = 0.8, pitch = 1.0) {
+    function playSfx(key, volume = 0.85, pitch = 1.0) {
       if (isMuted) return;
       ensureAudio();
-      if (!audioCtx || !sfxBuffers[key]) return;
-      const src = audioCtx.createBufferSource();
-      src.buffer = sfxBuffers[key];
-      src.playbackRate.value = pitch;
-      const gain = audioCtx.createGain();
-      gain.gain.value = volume;
-      src.connect(gain);
-      gain.connect(audioCtx.destination);
-      src.start(0);
+      if (audioCtx && sfxBuffers[key]) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = sfxBuffers[key];
+        src.playbackRate.value = pitch;
+        const gain = audioCtx.createGain();
+        gain.gain.value = volume;
+        src.connect(gain);
+        gain.connect(audioCtx.destination);
+        src.start(0);
+      } else if (sfxFallback[key]) {
+        try {
+          const a = sfxFallback[key].cloneNode();
+          a.volume = Math.min(1, volume);
+          a.play().catch(() => {});
+        } catch (_) {}
+      }
     }
+
+    // Try autoplay on open, and unlock immediately on first user interaction anywhere
+    window.addEventListener("load", () => {
+      if (!isMuted) startBgm();
+    });
+    const unlockAudio = () => {
+      ensureAudio();
+      if (!isMuted) startBgm();
+      document.removeEventListener("pointerdown", unlockAudio);
+      document.removeEventListener("keydown", unlockAudio);
+    };
+    document.addEventListener("pointerdown", unlockAudio, { passive: true });
+    document.addEventListener("keydown", unlockAudio, { passive: true });
 
     function formatTime(totalSeconds) {
       const s = Math.max(0, Math.floor(totalSeconds));
@@ -1122,19 +1158,23 @@
     });
     document.getElementById("hudHomeBtn").addEventListener("click", goToHome);
     document.getElementById("modalHomeBtn").addEventListener("click", goToHome);
-    muteBtn.addEventListener("click", () => {
+    function toggleMute() {
       ensureAudio();
       isMuted = !isMuted;
       try {
         localStorage.setItem(MUTE_KEY, isMuted ? "1" : "0");
       } catch (_) {}
       updateMuteIcon();
-      setBgmVolume(isCleared ? BGM_VOLUME * 0.42 : BGM_VOLUME);
-      if (!isMuted) {
-        if (bgmDesired) startBgm();
-        playSfx("flip", 0.55, 1.06);
+      if (isMuted) {
+        bgmAudio.volume = 0;
+        bgmAudio.pause();
+      } else {
+        setBgmVolume(isCleared ? BGM_VOLUME * 0.45 : BGM_VOLUME);
+        playSfx("flip", 0.65, 1.06);
       }
-    });
+    }
+    muteBtn.addEventListener("click", toggleMute);
+    if (titleMuteBtn) titleMuteBtn.addEventListener("click", toggleMute);
   </script>
 </body>
 </html>
